@@ -1,0 +1,87 @@
+name: Release on GitHub
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out mirrored tagged source
+        uses: actions/checkout@v4
+
+      - name: Validate version and build plugin ZIP
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = os.environ['RELEASE_TAG']
+          match = re.fullmatch(r'v(\d+)\.(\d+)\.(\d+)', tag)
+          if not match or int(match.group(3)) != 0:
+              sys.exit(f'Release tag must use vMAJOR.MINOR.0: {tag}')
+
+          module = ast.parse(Path('__init__.py').read_text(encoding='utf-8'))
+          plugin_version = None
+          for statement in module.body:
+              if isinstance(statement, ast.Assign) and any(
+                  isinstance(target, ast.Name) and target.id == 'PLUGIN_VERSION'
+                  for target in statement.targets
+              ):
+                  plugin_version = ast.literal_eval(statement.value)
+                  break
+          if not isinstance(plugin_version, tuple) or len(plugin_version) != 2 or not all(
+              isinstance(part, int) and part >= 0 for part in plugin_version
+          ):
+              sys.exit('PLUGIN_VERSION must be a two-part numeric tuple for Calibre')
+          plugin_version = plugin_version + (0,)
+          tag_version = tuple(map(int, match.groups()))
+          if plugin_version != tag_version:
+              sys.exit(f'Tag {tag} does not match PLUGIN_VERSION {plugin_version}')
+          PY
+
+          mkdir -p dist
+          python -m zipfile -c dist/calibre_bangumi.zip \
+            __init__.py bangumi.py gui.py custom_fields.py \
+            plugin-import-name-bangumi_metadata.txt README.md LICENSE
+
+          python - <<'PY'
+          import sys
+          from zipfile import ZipFile
+
+          expected = {
+              '__init__.py', 'bangumi.py', 'gui.py', 'custom_fields.py',
+              'plugin-import-name-bangumi_metadata.txt', 'README.md', 'LICENSE',
+          }
+          with ZipFile('dist/calibre_bangumi.zip') as archive:
+              names = archive.namelist()
+              if len(names) != len(expected) or set(names) != expected:
+                  sys.exit(f'Unexpected ZIP contents: {names}')
+              corrupt_file = archive.testzip()
+              if corrupt_file:
+                  sys.exit(f'Corrupt ZIP member: {corrupt_file}')
+          PY
+
+      - name: Create or update GitHub release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --notes "Automated release for $RELEASE_TAG"
+          fi
+          gh release upload "$RELEASE_TAG" dist/calibre_bangumi.zip --clobber
+          echo "Published $RELEASE_TAG / calibre_bangumi.zip on GitHub"

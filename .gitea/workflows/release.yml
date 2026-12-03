@@ -1,0 +1,148 @@
+name: Release on Gitea
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Validate version and build plugin ZIP
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = os.environ['RELEASE_TAG']
+          match = re.fullmatch(r'v(\d+)\.(\d+)\.(\d+)', tag)
+          if not match or int(match.group(3)) != 0:
+              sys.exit(f'Release tag must use vMAJOR.MINOR.0: {tag}')
+
+          module = ast.parse(Path('__init__.py').read_text(encoding='utf-8'))
+          plugin_version = None
+          for statement in module.body:
+              if isinstance(statement, ast.Assign) and any(
+                  isinstance(target, ast.Name) and target.id == 'PLUGIN_VERSION'
+                  for target in statement.targets
+              ):
+                  plugin_version = ast.literal_eval(statement.value)
+                  break
+          if not isinstance(plugin_version, tuple) or len(plugin_version) != 2 or not all(
+              isinstance(part, int) and part >= 0 for part in plugin_version
+          ):
+              sys.exit('PLUGIN_VERSION must be a two-part numeric tuple for Calibre')
+          plugin_version = plugin_version + (0,)
+          tag_version = tuple(map(int, match.groups()))
+          if plugin_version != tag_version:
+              sys.exit(f'Tag {tag} does not match PLUGIN_VERSION {plugin_version}')
+          PY
+
+          mkdir -p dist
+          python -m zipfile -c dist/calibre_bangumi.zip \
+            __init__.py bangumi.py gui.py custom_fields.py \
+            plugin-import-name-bangumi_metadata.txt README.md LICENSE
+
+          python - <<'PY'
+          import sys
+          from zipfile import ZipFile
+
+          expected = {
+              '__init__.py', 'bangumi.py', 'gui.py', 'custom_fields.py',
+              'plugin-import-name-bangumi_metadata.txt', 'README.md', 'LICENSE',
+          }
+          with ZipFile('dist/calibre_bangumi.zip') as archive:
+              names = archive.namelist()
+              if len(names) != len(expected) or set(names) != expected:
+                  sys.exit(f'Unexpected ZIP contents: {names}')
+              corrupt_file = archive.testzip()
+              if corrupt_file:
+                  sys.exit(f'Corrupt ZIP member: {corrupt_file}')
+          PY
+
+      - name: Create or update Gitea release asset
+        env:
+          GITEA_API_BASE: ${{ github.server_url }}/api/v1
+          GITEA_REPOSITORY: ${{ github.repository }}
+          GITEA_RELEASE_TOKEN: ${{ secrets.GITEA_RELEASE_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          token = os.environ.get('GITEA_RELEASE_TOKEN', '')
+          if not token:
+              sys.exit('Configure the GITEA_RELEASE_TOKEN Actions secret')
+
+          api_base = os.environ['GITEA_API_BASE'].rstrip('/')
+          repo = '/'.join(
+              urllib.parse.quote(part, safe='')
+              for part in os.environ['GITEA_REPOSITORY'].split('/', 1)
+          )
+          tag = os.environ['RELEASE_TAG']
+
+          def request(method, path, data=None, content_type='application/json'):
+              headers = {'Authorization': f'token {token}'}
+              if content_type:
+                  headers['Content-Type'] = content_type
+              req = urllib.request.Request(
+                  f'{api_base}{path}', data=data, headers=headers, method=method
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as response:
+                      return response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  return error.code, error.read()
+
+          releases_path = f'/repos/{repo}/releases'
+          tag_path = f'{releases_path}/tags/{urllib.parse.quote(tag, safe="")}'
+          status, payload = request('GET', tag_path)
+          if status == 404:
+              body = json.dumps({
+                  'tag_name': tag,
+                  'name': tag,
+                  'body': f'Automated release for {tag}',
+              }).encode()
+              status, payload = request('POST', releases_path, body)
+              if status == 409:
+                  status, payload = request('GET', tag_path)
+          if status not in (200, 201):
+              sys.exit(f'Gitea release API failed with HTTP {status}: {payload.decode(errors="replace")}')
+
+          release = json.loads(payload)
+          release_id = release['id']
+          assets_path = f'{releases_path}/{release_id}/assets'
+          status, payload = request('GET', assets_path)
+          if status != 200:
+              sys.exit(f'Could not list Gitea release assets (HTTP {status})')
+          for asset in json.loads(payload):
+              if asset.get('name') == 'calibre_bangumi.zip':
+                  status, _ = request('DELETE', f'{assets_path}/{asset["id"]}', content_type=None)
+                  if status not in (200, 204):
+                      sys.exit(f'Could not replace old ZIP asset (HTTP {status})')
+
+          upload_path = f'{assets_path}?{urllib.parse.urlencode({"name": "calibre_bangumi.zip"})}'
+          status, payload = request(
+              'POST', upload_path,
+              Path('dist/calibre_bangumi.zip').read_bytes(),
+              'application/zip',
+          )
+          if status not in (200, 201):
+              sys.exit(f'Could not upload ZIP to Gitea (HTTP {status}): {payload.decode(errors="replace")}')
+          print(f'Published {tag} / calibre_bangumi.zip on Gitea')
+          PY
