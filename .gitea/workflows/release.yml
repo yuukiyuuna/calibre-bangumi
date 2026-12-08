@@ -7,6 +7,8 @@ on:
 
 jobs:
   release:
+    # v1.1.0 is being retargeted without publishing another release.
+    if: ${{ github.ref != 'refs/tags/v1.1.0' }}
     runs-on: python
     steps:
       - name: Clone tagged source from Gitea
