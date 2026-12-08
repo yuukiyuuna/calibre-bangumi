@@ -72,6 +72,21 @@ class BangumiSearchTest(unittest.TestCase):
         self.assertEqual((result.id, result.parent.id, result.volume), (328734, 328731, 2))
         self.assertEqual(find_subjects(self.client, subject_id='https://example.com'), [])
 
+    def test_series_id_expands_to_related_books(self):
+        results = find_subjects(
+            self.client, '义妹生活 2', subject_id='328731', scope='books',
+            expand_series_id=True,
+        )
+        by_id = {item.id: item for item in results}
+        self.assertEqual(set(by_id), {318474, 328734, 497085})
+        self.assertTrue(all(not item.is_series for item in results))
+        self.assertEqual(by_id[328734].parent.id, 328731)
+        self.assertEqual(by_id[328734].volume, 2)
+        self.assertIsNone(by_id[497085].parent)
+
+        native_result, = find_subjects(self.client, subject_id='328731')
+        self.assertTrue(native_result.is_series)
+
     def test_unknown_volume_or_ambiguous_parent(self):
         first, = find_subjects(self.client, subject_id=318474)
         self.assertTrue(first.related_volume)

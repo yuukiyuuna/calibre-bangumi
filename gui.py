@@ -2,17 +2,17 @@ from queue import Empty, Queue
 from threading import Event, Lock, Thread
 
 from qt.core import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
     QHeaderView, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem, Qt,
     QTimer, QVBoxLayout,
 )
 
-from calibre.gui2 import error_dialog, question_dialog, warning_dialog
+from calibre.gui2 import error_dialog, warning_dialog
 from calibre.gui2.actions import InterfaceAction
 from calibre.gui2.metadata.config import ConfigWidget
 
 from . import metadata_language, normalize_languages
-from .bangumi import SCOPES, choose_file_languages, display_rows
+from .bangumi import choose_file_languages, display_rows
 
 
 BOOK_FORMATS = ('EPUB', 'AZW3', 'AZW', 'MOBI', 'PRC', 'AZW4', 'KFX')
@@ -91,13 +91,8 @@ class BangumiSearchDialog(QDialog):
         self.title = QLineEdit(self.book_title, self)
         self.subject_id = QLineEdit(self.book.get_identifiers().get('bgm', ''), self)
         self.subject_id.setPlaceholderText('留空时按书名搜索')
-        self.scope = QComboBox(self)
-        for key, label in SCOPES.items():
-            self.scope.addItem(label, key)
-        self.scope.setCurrentIndex(max(0, self.scope.findData(source.prefs['search_scope'])))
         form.addRow('书名', self.title)
         form.addRow('Bangumi ID', self.subject_id)
-        form.addRow('条目范围', self.scope)
         self.search_button = QPushButton('搜索', self)
         self.search_button.clicked.connect(self.search)
         self.title.returnPressed.connect(self.search)
@@ -184,7 +179,7 @@ class BangumiSearchDialog(QDialog):
         if not title and not subject_id:
             self.status.setText('请输入书名或 Bangumi ID。')
             return
-        scope, authors = self.scope.currentData(), self.book.authors
+        authors = self.book.authors
         identifiers = {'bgm': subject_id} if subject_id else {}
         if self.book.isbn:
             identifiers['isbn'] = self.book.isbn
@@ -197,7 +192,9 @@ class BangumiSearchDialog(QDialog):
             if languages is None:
                 languages = file_languages(self.db, self.book_id, normalize_languages(self.book.languages or ()), abort)
             client = self.source.client(log, abort, 10)
-            subjects = self.source.candidates(client, title, authors, identifiers, scope, languages)
+            subjects = self.source.candidates(
+                client, title, authors, identifiers, 'books', languages, expand_series_id=True,
+            )
             return subjects, languages, log.messages
 
         self.run_job(task, self.show_results)
@@ -210,10 +207,7 @@ class BangumiSearchDialog(QDialog):
             return subject.matched_title(language) or subject.title
 
         rows = display_rows(self.subjects, title_for)
-        annotate = any(duplicate for _, _, duplicate in rows) and question_dialog(
-            self, 'Bangumi 候选书名重复',
-            '部分候选书名相同。是否在本次列表的重名书名后加上条目类型括注？', default_yes=False,
-        )
+        annotate = self.source.prefs['annotate_duplicates']
         self.table.setRowCount(len(rows))
         for row, (subject, title, duplicate) in enumerate(rows):
             kind = f'{subject.platform} · {subject.kind_label}'
@@ -273,12 +267,12 @@ class BangumiSearchDialog(QDialog):
 
 def write_selection(source, db, book_id, subject, book_title, languages, cover=None):
     current = db.get_metadata(book_id)
-    mi = source.candidate_metadata(subject, book_title, current, languages)
+    mi = source.candidate_metadata(subject, book_title, current, languages, strict_localized=True)
     ignored = set(source.prefs['ignore_fields'])
     for field in ('tags', 'pubdate', 'publisher', 'comments', 'rating', 'series', 'languages'):
         if field in ignored:
             setattr(mi, field, None)
-    mi.series_index = current.series_index if mi.is_null('series') else mi.series_index
+    mi.series_index = current.series_index if mi.is_null('series_index') else mi.series_index
     if not mi.is_null('rating'):
         mi.rating *= 2
     if cover:

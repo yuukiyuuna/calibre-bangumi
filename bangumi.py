@@ -18,7 +18,7 @@ from urllib.request import AbstractHTTPHandler, ProxyHandler, Request, build_ope
 
 
 API_URL = 'https://api.bgm.tv/v0'
-SCOPES = {'all': '全部条目', 'series': '仅系列', 'books': '仅单行本或独立书籍'}
+SCOPES = {'all': '全部条目', 'series': '仅系列', 'books': '仅非系列书籍'}
 LANGUAGE_LABELS = {
     '中文': 'zh', '简体中文': 'zh', '繁体中文': 'zh', '简中': 'zh', '繁中': 'zh', 'Chinese': 'zh',
     '日文': 'ja', '日语': 'ja', '日本語': 'ja', 'Japanese': 'ja', '英文': 'en', '英语': 'en',
@@ -534,7 +534,8 @@ def rank_subject(subject, title, authors, isbn, preferred_language):
 
 
 def find_subjects(client, title='', authors=(), subject_id=None, isbn=None, scope='all',
-                  search_limit=5, result_limit=10, preferred_language=None):
+                  search_limit=5, result_limit=10, preferred_language=None,
+                  expand_series_id=False):
     title = clean(title)
     if subject_id is not None:
         id_text = str(subject_id).strip()
@@ -545,6 +546,29 @@ def find_subjects(client, title='', authors=(), subject_id=None, isbn=None, scop
         subject = client.detail(id_number)
         if subject is None:
             return []
+        if subject.is_series and expand_series_id:
+            links = client.relations(id_number)
+            if links is None or client.abort.is_set():
+                return []
+            related_ids = list(dict.fromkeys(item['id'] for item in links))
+            details = client.batch(client.detail, related_ids)
+            candidates = [details[item_id] for item_id in related_ids
+                          if details.get(item_id) and not details[item_id].is_series]
+            reverse = client.batch(client.relations, (item.id for item in candidates))
+            for item in candidates:
+                related = reverse.get(item.id)
+                parent_ids = {link['id'] for link in related or () if link.get('relation') == '系列'}
+                item.related_volume = bool(parent_ids)
+                if related is not None and parent_ids == {id_number}:
+                    item.parent = subject
+
+            result_limit = max(1, min(int(result_limit), 50))
+            candidates.sort(
+                key=lambda item: rank_subject(item, title, authors, isbn, preferred_language),
+                reverse=True,
+            )
+            visible = (item for item in candidates if client.allows_nsfw or not item.data.get('nsfw'))
+            return list(visible)[:result_limit] if not client.abort.is_set() else []
         if not subject.is_series:
             parents = {item['id'] for item in client.relations(id_number) or () if item.get('relation') == '系列'}
             subject.related_volume = bool(parents)

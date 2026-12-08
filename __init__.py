@@ -50,7 +50,9 @@ class BangumiMetadata(Source, InterfaceActionBase):
         Option('filter_number', 'number', 10, '最多显示的结果数', '包含从系列关系找到的候选。'),
         Option('tag_user_count', 'number', 5, '有效标签的最小打标签人数', '低于此人数的标签会被过滤。'),
         Option('tag_count', 'number', 10, '最大标签数量', '在条目元数据中保留的标签数量。'),
-        Option('search_scope', 'choices', 'all', '条目范围', '「Bangumi 搜索」中也可以为本次搜索修改范围。', SCOPES),
+        Option('search_scope', 'choices', 'all', '条目范围', '用于 Calibre 原生「下载元数据」；「Bangumi 搜索」始终只列书籍。', SCOPES),
+        Option('annotate_duplicates', 'bool', False, '为重名候选添加类型后缀',
+               '在「Bangumi 搜索」结果中为同名书籍附加类型和卷号。'),
         Option('access_token', 'string', '', 'Bangumi Access Token', '在 Bangumi 获取个人访问令牌。留空使用匿名查询。'),
         Option('proxy_url', 'string', '', '代理',
                '留空使用系统代理。支持 http://127.0.0.1:8080、socks5://127.0.0.1:1080 和 '
@@ -84,28 +86,31 @@ class BangumiMetadata(Source, InterfaceActionBase):
         client.user_agent = self.user_agent
         return client
 
-    def candidates(self, client, title, authors, identifiers, scope=None, languages=()):
+    def candidates(self, client, title, authors, identifiers, scope=None, languages=(), expand_series_id=False):
         if client is None:
             return []
         return find_subjects(
             client, title, authors or (), identifiers.get('bgm'), identifiers.get('isbn'),
             scope or self.prefs['search_scope'], self.prefs['search_limit'], self.prefs['filter_number'],
-            metadata_language(None, title, languages),
+            metadata_language(None, title, languages), expand_series_id=expand_series_id,
         )
 
-    def candidate_metadata(self, subject, title=None, existing=None, languages=()):
+    def candidate_metadata(self, subject, title=None, existing=None, languages=(), strict_localized=False):
         language = metadata_language(subject, title, languages)
         localized_title = subject.matched_title(language)
         if existing is not None:
             retained_title = existing.title if not existing.is_null('title') else None
         else:
             retained_title = clean(title)
-        chosen_title = localized_title or (retained_title if language else None) or subject.title
+        if strict_localized:
+            chosen_title = localized_title
+        else:
+            chosen_title = localized_title or (retained_title if language else None) or subject.title
         mi = Metadata(chosen_title, subject.authors)
 
         summary = subject.localized_summary(language)
-        if not summary and (not language or not retained_title or
-                            (existing is not None and existing.is_null('comments'))):
+        if not strict_localized and not summary and (not language or not retained_title or
+                                                     (existing is not None and existing.is_null('comments'))):
             summary = clean(subject.data.get('summary'))
         if summary:
             mi.comments = summary
@@ -126,9 +131,17 @@ class BangumiMetadata(Source, InterfaceActionBase):
             if isinstance(tag, dict) and isinstance(tag.get('count'), int)
             and tag['count'] >= min_votes and clean(tag.get('name'))
         ][:max(0, int(self.prefs['tag_count']))]
-        if subject.parent and subject.volume is not None:
-            mi.series = subject.parent.matched_title(language) or subject.parent.title
-            mi.series_index = subject.volume
+        if subject.parent:
+            volume = subject.volume
+            if strict_localized:
+                series = subject.parent.matched_title(language)
+                if series:
+                    mi.series = series
+                    if volume is not None:
+                        mi.series_index = volume
+            elif volume is not None:
+                mi.series = subject.parent.matched_title(language) or subject.parent.title
+                mi.series_index = volume
 
         mi.set_identifier('bgm', str(subject.id))
         for isbn in infobox_values(subject.data, 'ISBN', 'ISBN-13', 'ISBN-10'):

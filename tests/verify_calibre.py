@@ -28,7 +28,7 @@ from calibre_plugins.bangumi_metadata.gui import BangumiSearchDialog, file_langu
 
 TESTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTS), str(TESTS.parent)]
-from test_bangumi import BangumiSearchTest
+from test_bangumi import BangumiSearchTest, related, subject
 
 
 def epub(language):
@@ -156,6 +156,9 @@ def verify_proxy_configuration(source):
         configuration = source.config_widget()
         widgets = {widget.opt.name: widget for widget in configuration.widgets}
         token_field, proxy_field = widgets['access_token'], widgets['proxy_url']
+        assert 'annotate_duplicates' in widgets
+        assert not widgets['annotate_duplicates'].isChecked()
+        assert source.prefs.defaults['annotate_duplicates'] is False
         assert token_field.echoMode() == QLineEdit.EchoMode.Password
         assert list(widgets)[-4:] == ['access_token', 'proxy_url', 'include_nsfw', 'write_custom_fields']
         token_row = configuration.l.getItemPosition(configuration.l.indexOf(token_field))[0]
@@ -201,6 +204,17 @@ def verify():
 
     data = BangumiSearchTest('test_volume_ranking_and_language_alias')
     data.setUp()
+    target_data = subject(
+        286575, '処刑少女の生きる道(バージンロード) ―そして、彼女は甦る―',
+        summary='これは日本語のあらすじです。',
+    )
+    series_data = subject(
+        286528, '処刑少女の生きる道', '处刑少女的生存之道', series=True,
+        platform='小说',
+    )
+    data.data.update({286575: target_data, 286528: series_data})
+    data.links[286575] = [related(series_data, '系列')]
+    data.links[286528] = [related(target_data, '单行本')]
     for id_number in (328734, 408476):
         item = data.data[id_number]
         item['infobox'] = [{'key': '作者', 'value': 'Test Author'}, {'key': '日文名', 'value': '義妹生活 (2)'}]
@@ -249,26 +263,35 @@ def verify():
             source.download_cover(ThreadSafeLog(), queue, Event(), identifiers={'bgm': '408476'})
             assert queue.get_nowait() == (source, cover)
 
-            for annotate in (False, True):
-                dialog = BangumiSearchDialog(window, source, db, book_id)
-                name = dialog.__class__.__module__ + '.question_dialog'
-                with patch(name, return_value=annotate) as prompt:
-                    dialog.search()
-                    wait_for_results(app, dialog)
-                    prompt.assert_called_once()
-                row = next(row for row in range(dialog.table.rowCount()) if dialog.table.item(row, 3).text() == '408476')
-                assert ('漫画 · 第 2 卷' in dialog.table.item(row, 0).text()) == annotate
-                assert {dialog.table.item(i, 3).text() for i in range(dialog.table.rowCount())} >= {'328734', '408476'}
-                if annotate:
-                    dialog.languages = ['jpn']
-                    dialog.table.selectRow(row)
-                    dialog.cover.setChecked(True)
-                    dialog.apply()
-                    wait_for_results(app, dialog)
-                    assert dialog.result() == QDialog.DialogCode.Accepted
-                else:
-                    dialog.reject()
-                    assert dialog.result() == QDialog.DialogCode.Rejected
+            original_annotation_setting = source.prefs['annotate_duplicates']
+            try:
+                for annotate in (False, True):
+                    source.prefs['annotate_duplicates'] = annotate
+                    dialog = BangumiSearchDialog(window, source, db, book_id)
+                    name = dialog.__class__.__module__ + '.question_dialog'
+                    with patch(name, create=True) as prompt:
+                        dialog.search()
+                        wait_for_results(app, dialog)
+                        prompt.assert_not_called()
+                    assert not hasattr(dialog, 'scope')
+                    row = next(row for row in range(dialog.table.rowCount()) if dialog.table.item(row, 3).text() == '408476')
+                    assert ('漫画 · 第 2 卷' in dialog.table.item(row, 0).text()) == annotate
+                    assert {dialog.table.item(i, 3).text() for i in range(dialog.table.rowCount())} >= {'328734', '408476'}
+                    assert not ({'328731', '342552'} & {
+                        dialog.table.item(i, 3).text() for i in range(dialog.table.rowCount())
+                    })
+                    if annotate:
+                        dialog.languages = ['jpn']
+                        dialog.table.selectRow(row)
+                        dialog.cover.setChecked(True)
+                        dialog.apply()
+                        wait_for_results(app, dialog)
+                        assert dialog.result() == QDialog.DialogCode.Accepted
+                    else:
+                        dialog.reject()
+                        assert dialog.result() == QDialog.DialogCode.Rejected
+            finally:
+                source.prefs['annotate_duplicates'] = original_annotation_setting
 
             saved = db.get_metadata(book_id)
             assert saved.title == '義妹生活 (2)', saved.title
@@ -284,6 +307,67 @@ def verify():
 
             chosen, = source.candidates(source.client(ThreadSafeLog(), Event(), 5), 'Test title', [], {'bgm': '408476'})
             verify_custom_field_writes(window, source, db, book_id, chosen)
+
+            expanded = source.candidates(
+                source.client(ThreadSafeLog(), Event(), 5), '义妹生活 2', [], {'bgm': '328731'},
+                'books', ['jpn'], expand_series_id=True,
+            )
+            assert expanded and all(not item.is_series for item in expanded)
+            assert {'318474', '328734'} <= {str(item.id) for item in expanded}
+
+            locale_chinese = Metadata('旧中文书名', ['Existing Author'])
+            locale_chinese.comments = '保留的中文简介'
+            locale_chinese.series = '保留的系列'
+            locale_chinese.series_index = 7
+            chinese_id = db.create_book_entry(locale_chinese)
+            localized, = source.candidates(
+                source.client(ThreadSafeLog(), Event(), 5), locale_chinese.title, [],
+                {'bgm': '286575'}, 'books', ['zho'],
+            )
+            write_selection(source, db, chinese_id, localized, locale_chinese.title, ['zho'])
+            saved_chinese = db.get_metadata(chinese_id)
+            assert saved_chinese.title == '旧中文书名'
+            assert saved_chinese.comments == '保留的中文简介'
+            assert saved_chinese.series == '处刑少女的生存之道'
+            assert saved_chinese.series_index == 7
+
+            locale_japanese = Metadata('旧日文书名', ['Existing Author'])
+            locale_japanese.comments = '旧日文简介'
+            locale_japanese.series = '旧系列'
+            locale_japanese.series_index = 9
+            japanese_id = db.create_book_entry(locale_japanese)
+            write_selection(source, db, japanese_id, localized, locale_japanese.title, ['jpn'])
+            saved_japanese = db.get_metadata(japanese_id)
+            assert saved_japanese.title == target_data['name']
+            assert saved_japanese.comments == target_data['summary']
+            assert saved_japanese.series == series_data['name']
+            assert saved_japanese.series_index == 9
+
+            series_data['name_cn'] = ''
+            no_chinese_series = source.candidates(
+                source.client(ThreadSafeLog(), Event(), 5), locale_chinese.title, [],
+                {'bgm': '286575'}, 'books', ['zho'],
+            )[0]
+            write_selection(source, db, chinese_id, no_chinese_series, locale_chinese.title, ['zho'])
+            saved_chinese = db.get_metadata(chinese_id)
+            assert saved_chinese.title == '旧中文书名'
+            assert saved_chinese.comments == '保留的中文简介'
+            assert saved_chinese.series == '处刑少女的生存之道'
+            assert saved_chinese.series_index == 7
+
+            series_data['name_cn'] = '处刑少女的生存之道'
+            other_series = subject(999001, '別のシリーズ', '另一个系列', series=True, platform='小说')
+            data.data[999001] = other_series
+            data.links[286575].append(related(other_series, '系列'))
+            ambiguous, = source.candidates(
+                source.client(ThreadSafeLog(), Event(), 5), locale_chinese.title, [],
+                {'bgm': '286575'}, 'books', ['zho'],
+            )
+            assert ambiguous.parent is None
+            write_selection(source, db, chinese_id, ambiguous, locale_chinese.title, ['zho'])
+            saved_chinese = db.get_metadata(chinese_id)
+            assert saved_chinese.series == '处刑少女的生存之道'
+            assert saved_chinese.series_index == 7
         finally:
             db.backend.close()
     assert not qt_errors, qt_errors
