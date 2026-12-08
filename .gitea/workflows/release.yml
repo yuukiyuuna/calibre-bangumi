@@ -7,10 +7,16 @@ on:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: python
     steps:
-      - name: Check out tagged source
-        uses: actions/checkout@v4
+      - name: Clone tagged source from Gitea
+        env:
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          git clone --depth 1 --branch "$RELEASE_TAG" \
+            "${GITEA_SERVER_URL}/${GITEA_REPOSITORY}.git" .
 
       - name: Validate version and build plugin ZIP
         env:
@@ -73,7 +79,7 @@ jobs:
         env:
           GITEA_API_BASE: ${{ github.server_url }}/api/v1
           GITEA_REPOSITORY: ${{ github.repository }}
-          GITEA_RELEASE_TOKEN: ${{ secrets.GITEA_RELEASE_TOKEN }}
+          GITEA_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python - <<'PY'
@@ -87,7 +93,7 @@ jobs:
 
           token = os.environ.get('GITEA_RELEASE_TOKEN', '')
           if not token:
-              sys.exit('Configure the GITEA_RELEASE_TOKEN Actions secret')
+              sys.exit('Configure the RELEASE_TOKEN Actions secret')
 
           api_base = os.environ['GITEA_API_BASE'].rstrip('/')
           repo = '/'.join(

@@ -13,7 +13,7 @@ from .bangumi import (
 )
 
 
-PLUGIN_VERSION = (1, 0)
+PLUGIN_VERSION = (1, 1)
 BANGUMI_BASE_URL = 'https://bangumi.tv'
 
 
