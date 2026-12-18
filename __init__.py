@@ -13,7 +13,7 @@ from .bangumi import (
 )
 
 
-PLUGIN_VERSION = (1, 1)
+PLUGIN_VERSION = (1, 2)
 BANGUMI_BASE_URL = 'https://bangumi.tv'
 
 
@@ -47,12 +47,12 @@ class BangumiMetadata(Source, InterfaceActionBase):
 
     options = [
         Option('search_limit', 'number', 5, '初始搜索结果数量', '每次 Bangumi 搜索最多取多少个初始条目。'),
-        Option('filter_number', 'number', 10, '最多显示的结果数', '包含从系列关系找到的候选。'),
+        Option('filter_number', 'number', 10, '最多显示的结果数', '限制返回的候选数量。'),
         Option('tag_user_count', 'number', 5, '有效标签的最小打标签人数', '低于此人数的标签会被过滤。'),
         Option('tag_count', 'number', 10, '最大标签数量', '在条目元数据中保留的标签数量。'),
         Option('search_scope', 'choices', 'all', '条目范围', '用于 Calibre 原生「下载元数据」；「Bangumi 搜索」始终只列书籍。', SCOPES),
         Option('annotate_duplicates', 'bool', False, '为重名候选添加类型后缀',
-               '在「Bangumi 搜索」结果中为同名书籍附加类型和卷号。'),
+               '在「Bangumi 搜索」结果中为同名书籍附加类型。按 ID 查询时也可显示已识别的卷号。'),
         Option('access_token', 'string', '', 'Bangumi Access Token', '在 Bangumi 获取个人访问令牌。留空使用匿名查询。'),
         Option('proxy_url', 'string', '', '代理',
                '留空使用系统代理。支持 http://127.0.0.1:8080、socks5://127.0.0.1:1080 和 '
@@ -131,16 +131,13 @@ class BangumiMetadata(Source, InterfaceActionBase):
             if isinstance(tag, dict) and isinstance(tag.get('count'), int)
             and tag['count'] >= min_votes and clean(tag.get('name'))
         ][:max(0, int(self.prefs['tag_count']))]
-        if subject.parent:
-            volume = subject.volume
-            if strict_localized:
-                series = subject.parent.matched_title(language)
-                if series:
-                    mi.series = series
-                    if volume is not None:
-                        mi.series_index = volume
-            elif volume is not None:
-                mi.series = subject.parent.matched_title(language) or subject.parent.title
+        parent = subject.parent
+        if parent is not None and (volume := subject.volume) is not None:
+            series = parent.matched_title(language)
+            if not series and not strict_localized:
+                series = parent.title
+            if series:
+                mi.series = series
                 mi.series_index = volume
 
         mi.set_identifier('bgm', str(subject.id))

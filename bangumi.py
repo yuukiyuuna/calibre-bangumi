@@ -32,6 +32,9 @@ VOLUME_PATTERNS = (
     rf'\b(?:vol(?:ume)?\.?\s+|vol\.\s*|book\s+)({VOLUME_NUMBER})(?![\d.])',
     rf'[\[(]\s*({VOLUME_NUMBER})\s*[\])]',
 )
+ROMAN_VOLUME_TOKEN = re.compile(r'(?<=\s)[IVXLCDM]+(?=\s|$)')
+ROMAN_NUMERAL = re.compile(r'M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})')
+ROMAN_VALUES = {'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
 
 
 def clean(value):
@@ -120,6 +123,25 @@ def volume_number(title, parent_names=(), query=False):
     return None
 
 
+def roman_volume_numbers(title, parent_titles):
+    title = unicodedata.normalize('NFKC', clean(title))
+    if same_title(title) in parent_titles:
+        return
+    for match in ROMAN_VOLUME_TOKEN.finditer(title):
+        numeral = match[0]
+        if not ROMAN_NUMERAL.fullmatch(numeral):
+            continue
+        remaining = title[:match.start()] + title[match.end():]
+        if same_title(remaining) not in parent_titles:
+            continue
+        number = previous = 0
+        for digit in reversed(numeral):
+            value = ROMAN_VALUES[digit]
+            number += -value if value < previous else value
+            previous = value
+        yield float(number)
+
+
 def series_query(title):
     title = unicodedata.normalize('NFKC', title)
     patterns = (*VOLUME_PATTERNS, rf'\s+({VOLUME_NUMBER})$')
@@ -130,6 +152,11 @@ def series_query(title):
             if any(char.isalpha() for char in stem):
                 return stem
     return title
+
+
+def fallback_book_query(title):
+    parts = filter(None, re.split(r'[\W_]+', series_query(title)))
+    return max(parts, key=lambda part: (any(char.isalpha() for char in part), len(part)), default='')
 
 
 @dataclass
@@ -200,11 +227,16 @@ class Subject:
         if not self.related_volume:
             return None
         parents = self.parent.all_names if self.parent else ()
-        for title in self.all_names:
+        titles = self.all_names
+        for title in titles:
             number = volume_number(title, parents)
             if number is not None:
                 return number
-        return None
+        if not parents:
+            return None
+        parent_titles = {same_title(name) for name in parents}
+        numbers = {number for title in titles for number in roman_volume_numbers(title, parent_titles)}
+        return numbers.pop() if len(numbers) == 1 else None
 
     @property
     def kind_label(self):
@@ -486,17 +518,39 @@ class BangumiClient:
                     and type(item.get('id')) is int and item['id'] != subject_id]
         return None
 
+    def resolve_series(self, subject):
+        parents = {item['id'] for item in self.relations(subject.id) or () if item.get('relation') == '系列'}
+        subject.related_volume = bool(parents)
+        if len(parents) == 1:
+            parent = self.detail(next(iter(parents)))
+            if parent and parent.is_series:
+                subject.parent = parent
+
+    def search_page(self, title, limit, nsfw=False):
+        filters = {'type': [1]}
+        if nsfw is not None:
+            filters['nsfw'] = nsfw
+        response = self.json(f'/search/subjects?limit={limit}', {
+            'keyword': title, 'filter': filters,
+        }, restricted=nsfw is True)
+        if response is None:
+            return None
+        results = response.get('data') if isinstance(response, dict) else None
+        if not isinstance(results, list):
+            self.log.warning('Bangumi 返回的搜索结果格式无效。')
+            return None
+        items = {}
+        for item in results:
+            if (isinstance(item, dict) and type(item.get('id')) is int and item['id'] > 0
+                    and item.get('type') == 1 and (self.allows_nsfw or not item.get('nsfw'))):
+                items.setdefault(item['id'], Subject(item))
+        return items
+
     def seeds(self, title, limit):
         items = {}
         for restricted in (False, True) if self.allows_nsfw else (False,):
-            response = self.json(f'/search/subjects?limit={limit}', {
-                'keyword': title, 'filter': {'type': [1], 'nsfw': restricted},
-            }, restricted=restricted)
-            results = response.get('data') if isinstance(response, dict) else None
-            for item in results or ():
-                if isinstance(item, dict) and type(item.get('id')) is int and item.get('type') == 1:
-                    if self.allows_nsfw or not item.get('nsfw'):
-                        items.setdefault(item['id'], Subject(item))
+            for item_id, subject in (self.search_page(title, limit, nsfw=restricted) or {}).items():
+                items.setdefault(item_id, subject)
         return items
 
     def batch(self, function, ids):
@@ -531,6 +585,31 @@ def rank_subject(subject, title, authors, isbn, preferred_language):
         number is None and subject.is_series,
         bool(subject.matched_title(preferred_language)),
     )
+
+
+def search_books(client, title, authors=(), isbn=None, search_limit=5, result_limit=10, preferred_language=None):
+    """Return book candidates from search pages, or None if the search failed."""
+    title = clean(title)
+    if not title:
+        return []
+    limit = max(1, min(int(search_limit), 50))
+
+    def search(query):
+        items = client.search_page(query, limit, nsfw=None if client.allows_nsfw else False)
+        if items is None:
+            return None
+        return [item for item in items.values() if not item.is_series and item.title]
+
+    candidates = search(title)
+    if candidates == []:
+        fallback = fallback_book_query(title)
+        if fallback and same_title(fallback) != same_title(title):
+            candidates = search(fallback)
+    if candidates is None:
+        return None
+    result_limit = max(1, min(int(result_limit), 50))
+    candidates.sort(key=lambda item: rank_subject(item, title, authors, isbn, preferred_language), reverse=True)
+    return candidates[:result_limit]
 
 
 def find_subjects(client, title='', authors=(), subject_id=None, isbn=None, scope='all',
@@ -570,12 +649,7 @@ def find_subjects(client, title='', authors=(), subject_id=None, isbn=None, scop
             visible = (item for item in candidates if client.allows_nsfw or not item.data.get('nsfw'))
             return list(visible)[:result_limit] if not client.abort.is_set() else []
         if not subject.is_series:
-            parents = {item['id'] for item in client.relations(id_number) or () if item.get('relation') == '系列'}
-            subject.related_volume = bool(parents)
-            if len(parents) == 1:
-                parent = client.detail(next(iter(parents)))
-                if parent and parent.is_series:
-                    subject.parent = parent
+            client.resolve_series(subject)
         return [subject]
 
     if not title or client.abort.is_set():

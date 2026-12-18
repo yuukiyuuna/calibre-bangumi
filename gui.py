@@ -12,7 +12,7 @@ from calibre.gui2.actions import InterfaceAction
 from calibre.gui2.metadata.config import ConfigWidget
 
 from . import metadata_language, normalize_languages
-from .bangumi import choose_file_languages, display_rows
+from .bangumi import choose_file_languages, display_rows, search_books
 
 
 BOOK_FORMATS = ('EPUB', 'AZW3', 'AZW', 'MOBI', 'PRC', 'AZW4', 'KFX')
@@ -81,6 +81,7 @@ class BangumiSearchDialog(QDialog):
         self.book_title = self.book.title if not self.book.is_null('title') else ''
         self.languages = None
         self.subjects = []
+        self.title_search = False
         self.abort = Event()
         self.pending_job = None
         self.setWindowTitle('Bangumi 搜索')
@@ -138,7 +139,7 @@ class BangumiSearchDialog(QDialog):
             row = self.table.currentRow()
             selected = self.pending_job is None and 0 <= row < len(self.subjects)
             self.apply_button.setEnabled(selected)
-            self.cover.setEnabled(selected and bool(self.subjects[row].cover))
+            self.cover.setEnabled(selected and (self.title_search or bool(self.subjects[row].cover)))
 
     def run_job(self, task, done):
         self.abort = abort = Event()
@@ -179,12 +180,10 @@ class BangumiSearchDialog(QDialog):
         if not title and not subject_id:
             self.status.setText('请输入书名或 Bangumi ID。')
             return
-        authors = self.book.authors
-        identifiers = {'bgm': subject_id} if subject_id else {}
-        if self.book.isbn:
-            identifiers['isbn'] = self.book.isbn
+        authors, isbn = self.book.authors or (), self.book.isbn
         log = SearchLog()
         self.table.setRowCount(0)
+        self.subjects = []
         self.status.setText('正在读取书籍语言并搜索 Bangumi…')
 
         def task(abort):
@@ -192,15 +191,25 @@ class BangumiSearchDialog(QDialog):
             if languages is None:
                 languages = file_languages(self.db, self.book_id, normalize_languages(self.book.languages or ()), abort)
             client = self.source.client(log, abort, 10)
-            subjects = self.source.candidates(
-                client, title, authors, identifiers, 'books', languages, expand_series_id=True,
-            )
-            return subjects, languages, log.messages
+            subjects = None
+            if subject_id:
+                subjects = self.source.candidates(
+                    client, title, authors, {'bgm': subject_id, 'isbn': isbn}, 'books', languages,
+                    expand_series_id=True,
+                )
+            elif client is not None:
+                prefs = self.source.prefs
+                subjects = search_books(
+                    client, title, authors, isbn, prefs['search_limit'], prefs['filter_number'],
+                    metadata_language(None, title, languages),
+                )
+            return subjects, languages, log.messages, not subject_id
 
         self.run_job(task, self.show_results)
 
     def show_results(self, result):
-        self.subjects, self.languages, messages = result
+        subjects, self.languages, messages, self.title_search = result
+        self.subjects = subjects or []
 
         def title_for(subject):
             language = metadata_language(subject, self.book_title, self.languages)
@@ -210,12 +219,16 @@ class BangumiSearchDialog(QDialog):
         annotate = self.source.prefs['annotate_duplicates']
         self.table.setRowCount(len(rows))
         for row, (subject, title, duplicate) in enumerate(rows):
-            kind = f'{subject.platform} · {subject.kind_label}'
+            kind = subject.platform if self.title_search else f'{subject.platform} · {subject.kind_label}'
             shown_title = f'{title}（{kind}）' if annotate and duplicate else title
             for column, value in enumerate((shown_title, kind, '、'.join(subject.authors), str(subject.id))):
                 self.table.setItem(row, column, QTableWidgetItem(value))
         if rows:
             self.table.selectRow(0)
+        elif subjects is None:
+            messages = ['Bangumi 搜索失败。', *messages]
+        elif self.title_search:
+            messages = ['未检索到数据。可手动输入 Bangumi ID 进行精确搜索。', *messages]
         else:
             messages = ['没有找到可用的 Bangumi 条目。', *messages]
         self.status.setText('\n'.join(messages))
@@ -223,20 +236,41 @@ class BangumiSearchDialog(QDialog):
 
     def apply(self):
         row = self.table.currentRow()
-        if self.pending_job is not None or row < 0:
+        if self.pending_job is not None or not 0 <= row < len(self.subjects):
             return
         subject = self.subjects[row]
-        if self.cover.isChecked() and subject.cover:
-            log = SearchLog()
-            self.status.setText('正在下载所选条目的封面…')
-
-            def task(abort):
-                client = self.source.client(log, abort, 10)
-                return client.cover(subject.cover) if client else None
-
-            self.run_job(task, lambda data: self.save_selection(subject, data, log.messages))
-        else:
+        title_search = self.title_search
+        download_cover = self.cover.isEnabled() and self.cover.isChecked()
+        if not title_search and not download_cover:
             self.save_selection(subject)
+            return
+        include_series = 'series' not in self.source.prefs['ignore_fields']
+        log = SearchLog()
+        self.status.setText('正在读取所选书籍的详情…' if title_search else '正在下载所选条目的封面…')
+
+        def task(abort):
+            client = self.source.client(log, abort, 10)
+            chosen = subject
+            if title_search:
+                chosen = client.detail(subject.id) if client else None
+                if chosen is None:
+                    return None, None
+                if chosen.is_series:
+                    log.warning('该条目是系列主条目。请选择其他候选。')
+                    return None, None
+                if include_series:
+                    client.resolve_series(chosen)
+            cover = client.cover(chosen.cover) if client and download_cover else None
+            return chosen, cover
+
+        def finish(result):
+            chosen, cover = result
+            if chosen is None:
+                self.status.setText('\n'.join(['无法写入所选书籍，可重试。', *log.messages]))
+                return
+            self.save_selection(chosen, cover, log.messages)
+
+        self.run_job(task, finish)
 
     def save_selection(self, subject, cover=None, messages=()):
         if not self.db.has_id(self.book_id):
@@ -258,7 +292,7 @@ class BangumiSearchDialog(QDialog):
             error_dialog(self, '写入 Bangumi 元数据失败', type(error).__name__, show=True)
             return
         if messages:
-            error_dialog(self, '未下载封面', '\n'.join(messages), show=True)
+            warning_dialog(self, 'Bangumi 查询提示', '\n'.join(messages), show=True)
         if custom_warnings:
             warning_dialog(self, 'Bangumi 自定义列写入提示', '标准元数据已保存。展开详情查看自定义列写入问题。',
                            '\n'.join(custom_warnings), show=True)
@@ -269,10 +303,11 @@ def write_selection(source, db, book_id, subject, book_title, languages, cover=N
     current = db.get_metadata(book_id)
     mi = source.candidate_metadata(subject, book_title, current, languages, strict_localized=True)
     ignored = set(source.prefs['ignore_fields'])
-    for field in ('tags', 'pubdate', 'publisher', 'comments', 'rating', 'series', 'languages'):
+    for field in ('tags', 'pubdate', 'publisher', 'comments', 'rating', 'languages'):
         if field in ignored:
             setattr(mi, field, None)
-    mi.series_index = current.series_index if mi.is_null('series_index') else mi.series_index
+    if 'series' in ignored:
+        mi.series = mi.series_index = None
     if not mi.is_null('rating'):
         mi.rating *= 2
     if cover:

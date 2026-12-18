@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 from unittest.mock import patch
+from urllib.error import HTTPError
 from zipfile import ZipFile
 import sys
 
@@ -20,9 +21,9 @@ from calibre.utils.img import image_to_data
 from calibre.utils.logging import ThreadSafeLog
 from qt.core import QDialog, QImage, QLineEdit, QMainWindow, Qt
 
-from calibre_plugins.bangumi_metadata import BangumiMetadata
+from calibre_plugins.bangumi_metadata import BangumiMetadata, PLUGIN_VERSION
 from calibre_plugins.bangumi_metadata import custom_fields
-from calibre_plugins.bangumi_metadata.bangumi import BangumiClient
+from calibre_plugins.bangumi_metadata.bangumi import API_URL, BangumiClient, Subject
 from calibre_plugins.bangumi_metadata.gui import BangumiSearchDialog, file_languages, write_selection
 
 
@@ -178,6 +179,122 @@ def verify_proxy_configuration(source):
         source.prefs['proxy_url'] = original
 
 
+def verify_series_writes(app, window, source, db, data):
+    title = data.data[348566]['name']
+    series_title = data.data[341376]['name']
+    result, = identify(
+        ThreadSafeLog(), Event(), title=title, identifiers={'bgm': '348566'}, allowed_plugins={'Bangumi'},
+    )
+    assert result.get_identifiers()['bgm'] == '348566'
+    assert (result.series, result.series_index) == (series_title, 2)
+
+    book = Metadata(title, ['Existing Author'])
+    book.languages = ['jpn']
+    book_id = db.create_book_entry(book)
+    dialog = BangumiSearchDialog(window, source, db, book_id)
+    dialog.subject_id.setText('348566')
+    dialog.search()
+    wait_for_results(app, dialog)
+    roman, = dialog.subjects
+    assert dialog.table.item(0, 1).text() == '小说 · 第 2 卷'
+    dialog.apply()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    saved = db.get_metadata(book_id)
+    assert saved.get_identifiers()['bgm'] == '348566'
+    assert (saved.series, saved.series_index) == (series_title, 2)
+
+    client = source.client(ThreadSafeLog(), Event(), 5)
+    first, = source.candidates(client, series_title, [], {'bgm': '338043'}, 'books', ['jpn'])
+    blank_id = db.create_book_entry(Metadata(series_title, ['Existing Author']))
+    for target_id, expected in ((blank_id, (None, None)), (book_id, (series_title, 2))):
+        write_selection(source, db, target_id, first, series_title, ['jpn'])
+        saved = db.get_metadata(target_id)
+        assert saved.get_identifiers()['bgm'] == '338043'
+        assert (saved.series, saved.series_index) == expected
+
+    zero = Subject(subject(900001, f'{series_title} 第0卷'), parent=roman.parent, related_volume=True)
+    fractional = Subject(subject(900002, f'{series_title} (4.5)'), parent=roman.parent, related_volume=True)
+    original_ignored = source.prefs['ignore_fields']
+    try:
+        source.prefs['ignore_fields'] = ['series']
+        write_selection(source, db, book_id, fractional, title, ['jpn'])
+        saved = db.get_metadata(book_id)
+        assert (saved.series, saved.series_index) == (series_title, 2)
+    finally:
+        source.prefs['ignore_fields'] = original_ignored
+
+    for entry, volume in ((zero, 0), (fractional, 4.5)):
+        write_selection(source, db, book_id, entry, title, ['jpn'])
+        saved = db.get_metadata(book_id)
+        assert (saved.series, saved.series_index) == (series_title, volume)
+
+
+def verify_title_search_writes(app, window, source, db, data, requests):
+    title = data.data[348566]['name']
+    parents = data.links[348566]
+    old_series = ('Existing series', 7)
+    search_url = API_URL + '/search/subjects?limit=5'
+    detail_url = API_URL + '/subjects/348566'
+    relations_url = detail_url + '/subjects'
+    parent_url = API_URL + '/subjects/341376'
+    original_ignored = source.prefs['ignore_fields']
+    try:
+        for ignored, links, write_requests, expected_series in (
+            ([], parents, [detail_url, relations_url, parent_url], (data.data[341376]['name'], 2)),
+            ([], [], [detail_url, relations_url], old_series),
+            (['series'], parents, [detail_url], old_series),
+        ):
+            source.prefs['ignore_fields'] = ignored
+            book = Metadata(title, ['Existing Author'])
+            book.languages = ['jpn']
+            book.series, book.series_index = old_series
+            book_id = db.create_book_entry(book)
+            dialog = BangumiSearchDialog(window, source, db, book_id)
+            start = len(requests)
+            dialog.search()
+            wait_for_results(app, dialog)
+            assert requests[start:] == [search_url]
+            assert dialog.table.rowCount() == 1
+            assert dialog.table.item(0, 1).text() == '小说'
+            assert dialog.table.item(0, 3).text() == '348566'
+
+            if ignored:
+                with patch.dict(data.data, {348566: None}):
+                    dialog.apply()
+                    wait_for_results(app, dialog)
+                assert requests[start:] == [search_url, detail_url]
+                assert dialog.apply_button.isEnabled() and 'HTTP 404' in dialog.status.text()
+                assert 'bgm' not in db.get_metadata(book_id).get_identifiers()
+
+            start = len(requests)
+            with patch.dict(data.links, {348566: links}):
+                dialog.apply()
+                wait_for_results(app, dialog)
+            assert requests[start:] == write_requests
+            assert dialog.result() == QDialog.DialogCode.Accepted
+            saved = db.get_metadata(book_id)
+            assert saved.get_identifiers()['bgm'] == '348566'
+            assert (saved.series, saved.series_index) == expected_series
+    finally:
+        source.prefs['ignore_fields'] = original_ignored
+
+
+def verify_title_search_errors(app, window, source, db):
+    book_id = db.create_book_entry(Metadata('Unknown title', ['Existing Author']))
+    for responses, expected in (
+        ([b'{"data":[]}', b'{"data":[]}'], '未检索到数据。可手动输入 Bangumi ID 进行精确搜索。'),
+        ([HTTPError(API_URL, 429, 'Too Many Requests', {}, None)], 'Bangumi 搜索失败。\nBangumi 请求失败（HTTP 429）。'),
+    ):
+        dialog = BangumiSearchDialog(window, source, db, book_id)
+        with patch.object(BangumiClient, '_request', side_effect=responses) as request:
+            dialog.search()
+            wait_for_results(app, dialog)
+            assert request.call_count == len(responses)
+        assert dialog.table.rowCount() == 0 and not dialog.apply_button.isEnabled()
+        assert dialog.status.text() == expected
+        dialog.reject()
+
+
 def verify():
     app = Application([])
     qt_errors = []
@@ -192,8 +309,9 @@ def verify():
     cover = image_to_data(image)
     source, = [item for item in metadata_plugins(['identify']) if item.name == 'Bangumi']
     assert isinstance(source, BangumiMetadata)
-    assert source.version == (1, 0) and source.author == 'Hancl'
-    assert source.client(ThreadSafeLog(), Event(), 3).user_agent == 'Hancl/calibre-bangumi/1.0'
+    assert source.version == PLUGIN_VERSION and len(source.version) == 2 and source.author == 'Hancl'
+    version = '.'.join(map(str, PLUGIN_VERSION))
+    assert source.client(ThreadSafeLog(), Event(), 3).user_agent == f'Hancl/calibre-bangumi/{version}'
     assert source in list(interface_actions())
     window = QMainWindow()
     action = source.load_actual_plugin(window)
@@ -205,15 +323,15 @@ def verify():
     data = BangumiSearchTest('test_volume_ranking_and_language_alias')
     data.setUp()
     target_data = subject(
-        286575, '処刑少女の生きる道(バージンロード) ―そして、彼女は甦る―',
+        290395, '処刑少女の生きる道(バージンロード) (2) ―ホワイト・アウト―',
         summary='これは日本語のあらすじです。',
     )
     series_data = subject(
         286528, '処刑少女の生きる道', '处刑少女的生存之道', series=True,
         platform='小说',
     )
-    data.data.update({286575: target_data, 286528: series_data})
-    data.links[286575] = [related(series_data, '系列')]
+    data.data.update({290395: target_data, 286528: series_data})
+    data.links[290395] = [related(series_data, '系列')]
     data.links[286528] = [related(target_data, '单行本')]
     for id_number in (328734, 408476):
         item = data.data[id_number]
@@ -222,7 +340,10 @@ def verify():
         item['rating'] = {'score': 8}
         item['images'] = {'large': f'https://lain.bgm.tv/{id_number}.jpg'}
 
+    requests = []
+
     def request(self, url, payload=None, authenticated=False):
+        requests.append(url)
         if url.startswith('https://lain.bgm.tv/'):
             assert not authenticated
             return cover
@@ -238,6 +359,10 @@ def verify():
         db = Cache(DB(directory))
         db.init()
         try:
+            verify_series_writes(app, window, source, db, data)
+            verify_title_search_writes(app, window, source, db, data, requests)
+            verify_title_search_errors(app, window, source, db)
+
             old = Metadata('义妹生活 2', ['Existing Author'])
             old.languages = ['eng']
             old.comments = 'Existing summary.'
@@ -269,13 +394,16 @@ def verify():
                     source.prefs['annotate_duplicates'] = annotate
                     dialog = BangumiSearchDialog(window, source, db, book_id)
                     name = dialog.__class__.__module__ + '.question_dialog'
+                    start = len(requests)
                     with patch(name, create=True) as prompt:
                         dialog.search()
                         wait_for_results(app, dialog)
                         prompt.assert_not_called()
                     assert not hasattr(dialog, 'scope')
+                    assert requests[start:] == [API_URL + '/search/subjects?limit=5']
                     row = next(row for row in range(dialog.table.rowCount()) if dialog.table.item(row, 3).text() == '408476')
-                    assert ('漫画 · 第 2 卷' in dialog.table.item(row, 0).text()) == annotate
+                    assert ('（漫画）' in dialog.table.item(row, 0).text()) == annotate
+                    assert dialog.table.item(row, 1).text() == '漫画'
                     assert {dialog.table.item(i, 3).text() for i in range(dialog.table.rowCount())} >= {'328734', '408476'}
                     assert not ({'328731', '342552'} & {
                         dialog.table.item(i, 3).text() for i in range(dialog.table.rowCount())
@@ -287,6 +415,10 @@ def verify():
                         dialog.apply()
                         wait_for_results(app, dialog)
                         assert dialog.result() == QDialog.DialogCode.Accepted
+                        assert requests[start + 1:] == [
+                            API_URL + '/subjects/408476', API_URL + '/subjects/408476/subjects',
+                            API_URL + '/subjects/342552', 'https://lain.bgm.tv/408476.jpg',
+                        ]
                     else:
                         dialog.reject()
                         assert dialog.result() == QDialog.DialogCode.Rejected
@@ -322,14 +454,14 @@ def verify():
             chinese_id = db.create_book_entry(locale_chinese)
             localized, = source.candidates(
                 source.client(ThreadSafeLog(), Event(), 5), locale_chinese.title, [],
-                {'bgm': '286575'}, 'books', ['zho'],
+                {'bgm': '290395'}, 'books', ['zho'],
             )
             write_selection(source, db, chinese_id, localized, locale_chinese.title, ['zho'])
             saved_chinese = db.get_metadata(chinese_id)
             assert saved_chinese.title == '旧中文书名'
             assert saved_chinese.comments == '保留的中文简介'
             assert saved_chinese.series == '处刑少女的生存之道'
-            assert saved_chinese.series_index == 7
+            assert saved_chinese.series_index == 2
 
             locale_japanese = Metadata('旧日文书名', ['Existing Author'])
             locale_japanese.comments = '旧日文简介'
@@ -341,12 +473,13 @@ def verify():
             assert saved_japanese.title == target_data['name']
             assert saved_japanese.comments == target_data['summary']
             assert saved_japanese.series == series_data['name']
-            assert saved_japanese.series_index == 9
+            assert saved_japanese.series_index == 2
 
             series_data['name_cn'] = ''
+            db.set_field('series_index', {chinese_id: 7})
             no_chinese_series = source.candidates(
                 source.client(ThreadSafeLog(), Event(), 5), locale_chinese.title, [],
-                {'bgm': '286575'}, 'books', ['zho'],
+                {'bgm': '290395'}, 'books', ['zho'],
             )[0]
             write_selection(source, db, chinese_id, no_chinese_series, locale_chinese.title, ['zho'])
             saved_chinese = db.get_metadata(chinese_id)
@@ -358,10 +491,10 @@ def verify():
             series_data['name_cn'] = '处刑少女的生存之道'
             other_series = subject(999001, '別のシリーズ', '另一个系列', series=True, platform='小说')
             data.data[999001] = other_series
-            data.links[286575].append(related(other_series, '系列'))
+            data.links[290395].append(related(other_series, '系列'))
             ambiguous, = source.candidates(
                 source.client(ThreadSafeLog(), Event(), 5), locale_chinese.title, [],
-                {'bgm': '286575'}, 'books', ['zho'],
+                {'bgm': '290395'}, 'books', ['zho'],
             )
             assert ambiguous.parent is None
             write_selection(source, db, chinese_id, ambiguous, locale_chinese.title, ['zho'])

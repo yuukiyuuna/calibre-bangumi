@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 
 from bangumi import (
     API_URL, BangumiClient, Subject, book_language, choose_file_languages, display_rows,
-    find_subjects, parse_proxy, volume_number,
+    fallback_book_query, find_subjects, parse_proxy, search_books, volume_number,
 )
 
 
@@ -33,20 +33,37 @@ class BangumiSearchTest(unittest.TestCase):
         manga_two = subject(408476, '義妹生活 (2)', platform='漫画')
         extra = subject(497085, '義妹生活 アートワークス')
         restricted = subject(900000, '義妹生活 (3)', nsfw=True)
-        self.data = {item['id']: item for item in (novel, manga, first, novel_two, manga_two, extra, restricted)}
+        silent_witch = subject(341376, 'サイレント・ウィッチ 沈黙の魔女の隠しごと', 'Silent Witch 沉默魔女的秘密', True)
+        silent_witch_first = subject(338043, silent_witch['name'])
+        silent_witch_two = subject(348566, 'サイレント・ウィッチ II 沈黙の魔女の隠しごと')
+        self.data = {item['id']: item for item in (
+            novel, manga, first, novel_two, manga_two, extra, restricted,
+            silent_witch, silent_witch_first, silent_witch_two,
+        )}
         self.links = {
             328731: [related(first, '单行本'), related(novel_two, '单行本'), related(manga, '书籍'),
                      related(extra, '画集'), related(restricted, '单行本')],
             342552: [related(manga_two, '单行本')],
             318474: [related(novel, '系列')], 328734: [related(novel, '系列')],
             408476: [related(manga, '系列')], 900000: [related(novel, '系列')],
+            341376: [related(silent_witch_first, '单行本'), related(silent_witch_two, '单行本')],
+            338043: [related(silent_witch, '系列')], 348566: [related(silent_witch, '系列')],
         }
         self.client = BangumiClient(Mock(), Event(), 3)
         self.client._request = Mock(side_effect=self.request)
 
     def request(self, url, payload, authenticated):
         if url.startswith(API_URL + '/search'):
-            items = [self.data[900000]] if payload['filter']['nsfw'] else [self.data[n] for n in (328731, 342552, 328734)]
+            nsfw = payload['filter'].get('nsfw')
+            if nsfw is True:
+                ids = (900000,)
+            elif payload['keyword'] == self.data[348566]['name']:
+                ids = (341376, 348566)
+            else:
+                ids = (328731, 342552, 328734, 408476)
+            if nsfw is None and authenticated:
+                ids = (*ids, 900000)
+            items = [self.data[n] for n in ids]
             return json.dumps({'data': items}).encode()
         path = url.removeprefix(API_URL + '/subjects/').split('/')
         item = int(path[0])
@@ -95,6 +112,56 @@ class BangumiSearchTest(unittest.TestCase):
         result, = find_subjects(self.client, subject_id=328734)
         self.assertIsNone(result.parent)
 
+    def test_roman_volume_in_series_title(self):
+        result, = find_subjects(self.client, subject_id=348566)
+        self.assertEqual((result.parent.id, result.volume), (341376, 2))
+        results = find_subjects(self.client, result.title, scope='books')
+        self.assertEqual((results[0].id, results[0].volume), (348566, 2))
+        results = find_subjects(self.client, subject_id=341376, expand_series_id=True)
+        self.assertEqual({item.id: item.volume for item in results}, {338043: None, 348566: 2})
+
+    def test_book_search_returns_only_book_previews_from_one_request(self):
+        results = search_books(self.client, '义妹生活 2')
+        self.assertEqual({item.id for item in results}, {328734, 408476})
+        self.assertTrue(all(not item.related_volume and item.parent is None for item in results))
+        self.client._request.assert_called_once_with(API_URL + '/search/subjects?limit=5', {
+            'keyword': '义妹生活 2', 'filter': {'type': [1], 'nsfw': False},
+        }, False)
+
+    def test_book_search_falls_back_once_when_the_page_only_has_series(self):
+        self.client._request.side_effect = [
+            json.dumps({'data': [self.data[328731], self.data[342552]]}).encode(),
+            json.dumps({'data': [self.data[328734]]}).encode(),
+        ]
+        results = search_books(self.client, '義妹生活 ／ 附录 第２卷')
+        self.assertEqual([item.id for item in results], [328734])
+        self.assertEqual(
+            [(call.args[0], call.args[1]['keyword']) for call in self.client._request.call_args_list],
+            [(API_URL + '/search/subjects?limit=5', '義妹生活 ／ 附录 第２卷'),
+             (API_URL + '/search/subjects?limit=5', '義妹生活')],
+        )
+
+    def test_book_search_skips_repeating_the_same_keyword(self):
+        self.client._request.side_effect = None
+        self.client._request.return_value = b'{"data":[]}'
+        self.assertEqual(search_books(self.client, 'Ｂｏｏｋ'), [])
+        self.assertEqual(self.client._request.call_count, 1)
+
+    def test_book_search_does_not_retry_a_rate_limited_search(self):
+        self.client._request.side_effect = HTTPError(API_URL, 429, 'Too Many Requests', {}, None)
+        self.assertIsNone(search_books(self.client, '義妹生活 2'))
+        self.assertEqual(self.client._request.call_count, 1)
+        self.client.log.warning.assert_called_once_with('Bangumi 请求失败（HTTP 429）。')
+
+    def test_book_search_fetches_restricted_and_regular_books_in_the_same_page(self):
+        self.client.token = 'example-token'
+        self.client.include_nsfw = True
+        results = search_books(self.client, '义妹生活 2')
+        self.assertEqual({item.id for item in results}, {328734, 408476, 900000})
+        self.client._request.assert_called_once_with(API_URL + '/search/subjects?limit=5', {
+            'keyword': '义妹生活 2', 'filter': {'type': [1]},
+        }, True)
+
     def test_partial_timeout_preserves_other_results(self):
         def request(url, payload, authenticated):
             if url.endswith('/328731/subjects') or url.endswith('/328734'):
@@ -129,6 +196,39 @@ class BangumiSearchTest(unittest.TestCase):
         self.assertIn(328731, {item.id for item in results})
         self.assertNotIn(900000, {item.id for item in results})
         self.assertNotIn('example-token', str(self.client.log.warning.call_args_list))
+
+
+class VolumeTest(unittest.TestCase):
+    def test_fallback_book_query_chooses_the_longest_meaningful_fragment(self):
+        for title, expected in (
+            ('短篇—故事长篇 第２卷', '故事长篇'), ('AB·CD', 'AB'),
+            ('12345 / 短篇', '短篇'), ('1―１９８４', '1984'), ('＿/?', ''),
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(fallback_book_query(title), expected)
+
+    def test_roman_volume_requires_a_matching_series_title(self):
+        parent = Subject(subject(1, 'Book Subtitle', series=True, infobox=[
+            {'key': '别名', 'value': 'Series Alias'},
+        ]))
+        for title, expected in (
+            ('Book Ⅻ Subtitle', 12), ('Book Subtitle IV', 4), ('Series Alias VI', 6),
+            ('Book Subtitle IIV', None), ('Book Subtitle Mix', None), ('Book II Subtitle Extra', None),
+            ('Book Subtitle 第0卷', 0), ('Book Subtitle (4.5)', 4.5),
+        ):
+            with self.subTest(title=title):
+                entry = Subject(subject(2, title), parent=parent, related_volume=True)
+                self.assertEqual(entry.volume, expected)
+
+        unconfirmed = Subject(subject(2, 'Book Subtitle II'), related_volume=True)
+        self.assertIsNone(unconfirmed.volume)
+
+    def test_conflicting_roman_volume_aliases_are_ambiguous(self):
+        parent = Subject(subject(1, 'Book Subtitle', series=True))
+        entry = Subject(subject(2, 'Book II Subtitle', infobox=[
+            {'key': '别名', 'value': 'Book III Subtitle'},
+        ]), parent=parent, related_volume=True)
+        self.assertIsNone(entry.volume)
 
 
 class LanguageTest(unittest.TestCase):
