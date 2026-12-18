@@ -35,6 +35,8 @@ VOLUME_PATTERNS = (
 ROMAN_VOLUME_TOKEN = re.compile(r'(?<=\s)[IVXLCDM]+(?=\s|$)')
 ROMAN_NUMERAL = re.compile(r'M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})')
 ROMAN_VALUES = {'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
+EBOOK_EDITION_PREFIX = re.compile(r'^(?:【\s*電子(?:書籍)?版?限定(?:特典(?:付き?|つき)?)?\s*】\s*)+')
+JAPANESE_IMPRINT_SUFFIX = re.compile(r'\s*(?:\([^()（）]*文庫\s*\)|（[^()（）]*文庫\s*）)$')
 
 
 def clean(value):
@@ -592,6 +594,8 @@ def search_books(client, title, authors=(), isbn=None, search_limit=5, result_li
     title = clean(title)
     if not title:
         return []
+    without_edition = EBOOK_EDITION_PREFIX.sub('', title)
+    title = JAPANESE_IMPRINT_SUFFIX.sub('', without_edition).strip() or title
     limit = max(1, min(int(search_limit), 50))
 
     def search(query):

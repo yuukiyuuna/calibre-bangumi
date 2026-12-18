@@ -128,6 +128,22 @@ class BangumiSearchTest(unittest.TestCase):
             'keyword': '义妹生活 2', 'filter': {'type': [1], 'nsfw': False},
         }, False)
 
+    def test_book_search_removes_ebook_labels_before_the_first_request(self):
+        volume = subject(552820, '私の怪談師はポンコツ可愛い (1) 怪談収集はデートに含まれますか?')
+        self.client._request.side_effect = [json.dumps({'data': [volume]}).encode()]
+        results = search_books(self.client, '【電子版限定特典付き】私の怪談師はポンコツ可愛い1 (HJ文庫)')
+        self.assertEqual([item.id for item in results], [552820])
+        self.client._request.assert_called_once_with(API_URL + '/search/subjects?limit=5', {
+            'keyword': '私の怪談師はポンコツ可愛い1', 'filter': {'type': [1], 'nsfw': False},
+        }, False)
+
+    def test_book_search_preserves_title_brackets_and_volume(self):
+        title = '【推しの子】 (2)'
+        search_books(self.client, title)
+        self.client._request.assert_called_once_with(API_URL + '/search/subjects?limit=5', {
+            'keyword': title, 'filter': {'type': [1], 'nsfw': False},
+        }, False)
+
     def test_book_search_falls_back_once_when_the_page_only_has_series(self):
         self.client._request.side_effect = [
             json.dumps({'data': [self.data[328731], self.data[342552]]}).encode(),
